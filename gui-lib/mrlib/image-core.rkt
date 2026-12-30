@@ -140,6 +140,7 @@ has been moved out).
 ;;                  angle positive-real 
 ;;                  hash[(list boolean[flip] number[x-scale] number[y-scale] number[angle])
 ;;                       -o> (is-a?/c bitmap%)])
+;;                    also, hash["png-bytes"] ∈ bytes, recording the png bytes for this bitmap
 ;;    NOTE: bitmap copying needs to happen in 'write' and 'read' methods
 (define-struct/reg-mk ibitmap #:reflect-id bitmap (raw-bitmap angle x-scale y-scale cache)
   #:omit-define-syntaxes #:transparent
@@ -473,13 +474,25 @@ has been moved out).
         (set-box/f! rspace 0)))
 
     (define/override (write f)
-      (define bytes (image->snipclass-bytes this))
-      (send f put (bytes-length bytes) bytes))
+      (define separately-written-bytes-ht (make-hash))
+      (define image-bytes
+        (parameterize ([snipclass-bytes->image-separately-written-bytes separately-written-bytes-ht])
+          (image->snipclass-bytes this)))
+      (let ([key #"bmps-then-parsed"])
+        (send f put (bytes-length key) key))
+      (define bitmaps-count (hash-count separately-written-bytes-ht))
+      (send f put bitmaps-count)
+      (for ([i (in-range bitmaps-count)])
+        (define bytes (hash-ref separately-written-bytes-ht i))
+        (send f put (bytes-length bytes) bytes))
+      (send f put (bytes-length image-bytes) image-bytes))
     
     (super-new)
     
     (inherit set-snipclass)
     (set-snipclass snip-class)))
+
+(define snipclass-bytes->image-separately-written-bytes (make-parameter #f))
 
 (define (definitely-same-image? i1 i2)
   (cond
@@ -508,7 +521,20 @@ has been moved out).
 (define racket/base:read read)
 (define image-snipclass% 
   (class snip-class%
-    (define/override (read f) (snipclass-bytes->image (send f get-unterminated-bytes)))
+    (define/override (read f)
+      (define bts (send f get-unterminated-bytes))
+      (define-values (new-bts separately-written-bytes-ht)
+        (cond
+          [(equal? bts #"bmps-then-parsed")
+           (define bytes-count (send f get-exact))
+           (define separately-written-bytes-ht (make-hash))
+           (for ([i (in-range bytes-count)])
+             (hash-set! separately-written-bytes-ht i (send f get-unterminated-bytes)))
+           (values (send f get-unterminated-bytes) separately-written-bytes-ht)]
+          [else
+           (values bts #f)]))
+      (parameterize ([snipclass-bytes->image-separately-written-bytes separately-written-bytes-ht])
+        (snipclass-bytes->image new-bts)))
     (super-new)))
 
 (define (snipclass-bytes->image bytes)
@@ -527,8 +553,7 @@ has been moved out).
 
 (define (image->snipclass-bytes img)
   (define bp (open-output-bytes))
-  (parameterize ([print-graph #t]
-                 [bitmap-write-cache (make-hasheq)])
+  (parameterize ([print-graph #t])
     (:write (list (send img get-shape)
                   (send img get-bb)
                   (send img get-pinhole))
@@ -545,6 +570,7 @@ has been moved out).
 (define (set-box/f! b v) (when (box? b) (set-box! b v)))
  
 (define (parse sexp)
+  (define png-bytes-cache (make-hash))
   (let/ec k
     (let loop ([sexp sexp])
       (cond
@@ -557,13 +583,39 @@ has been moved out).
              (cond
                [(bytes? (vector-ref sexp 0))
                 ;; bitmaps are vectors with a bytes in the first field
-                ;; in older versions, there were three elements of the vector
-                ;; and the bytes in the first element were the raw bytes (from get-argb-pixels)
-                ;; in the current version, the bytes are png bytes and there are two elements
-                ;; in the vector; the second is the backing scale
-                (if (= (vector-length sexp) 3)
-                    (apply bytes->bitmap (vector->list sexp))
-                    (apply png-bytes->bitmap (vector->list sexp)))]
+                ;; in much older versions, there were three elements of the vector
+                ;;    and the bytes in the first element were the raw bytes (from get-argb-pixels)
+                ;; in older versions, the bytes are png bytes and there are two elements
+                ;;    in the vector; the second is the backing scale
+                (cond
+                  [(= (vector-length sexp) 3)
+                   (apply bytes->bitmap (vector->list sexp))]
+                  [else
+                   (define bmp (apply png-bytes->bitmap (vector->list sexp)))
+                   ;; when we read the bitmap in as png bytes, stash the bytes
+                   ;; so the enclosing call can save them in the `ibitmap` struct
+                   (hash-set! png-bytes-cache bmp sexp)
+                   bmp])]
+               [(equal? (vector-ref sexp 0) 'separately-written-bytes)
+                ;; in the current version, the bytes are written separately and
+                ;; will be in the hash that's in the `separately-written-bytes`
+                ;; parameter, with the vector containing being a natural that
+                ;; is the key into the hash and the backing scale
+                (define separately-written-bytes-ht (snipclass-bytes->image-separately-written-bytes))
+                (cond
+                  [separately-written-bytes-ht
+                   (define index (vector-ref sexp 1))
+                   (define backing-scale (vector-ref sexp 2))
+                   (define fixed-up-vector
+                     (vector (hash-ref separately-written-bytes-ht index)
+                             backing-scale))
+                   (define bmp
+                     (apply png-bytes->bitmap (vector->list fixed-up-vector)))
+                   (hash-set! png-bytes-cache bmp fixed-up-vector)
+                   bmp]
+                  [else
+                   ;; here something went wrong; just make a bogus bitmap
+                   (make-bitmap 10 10)])]
                [else
                 (let* ([tag (vector-ref sexp 0)]
                        [args (cdr (vector->list sexp))]
@@ -608,7 +660,13 @@ has been moved out).
                        [else
                         (constructor width height angle mode color #f)])]
                     [(and constructor (procedure-arity-includes? constructor arg-count))
-                     (apply constructor parsed-args)]
+                     (define ans (apply constructor parsed-args))
+                     (when (ibitmap? ans)
+                       ;; populate the ibitmap cache (if possible) to make saving faster
+                       (define cached-png-bytes (hash-ref png-bytes-cache (ibitmap-raw-bitmap ans) #f))
+                       (when cached-png-bytes
+                         (hash-set! (ibitmap-cache ans) "png-bytes" cached-png-bytes)))
+                     ans]
                     [(and (eq? tag 'struct:bitmap)
                           (= arg-count 7))
                      ;; we changed the arity of the bitmap constructor from old versions,
@@ -1800,7 +1858,6 @@ the mask bitmap and the original bitmap are all together in a single bytes!
               (make-bb w h h)
               #f))
 
-(define bitmap-write-cache (make-parameter #f))
 (define (bitmap-write bitmap port mode)
   (define v (struct->vector bitmap))
   (define recur
@@ -1809,22 +1866,31 @@ the mask bitmap and the original bitmap are all together in a single bytes!
       [(#f) display]
       [else (lambda (p port) (print p port mode))]))
 
-  (define (to-bytes o)
-    (define cache (bitmap-write-cache))
-    (define already-gotten-bytes (and cache (hash-ref cache o #f)))
+  ;; update the bitmap to png bytes
+  (define the-bitmap-index 1)
+  (define o (vector-ref v the-bitmap-index))
+  (define nv
     (cond
-      [already-gotten-bytes already-gotten-bytes]
+      [(not o) #f]
+      [(hash-ref (ibitmap-cache bitmap) "png-bytes" #f)
+       =>
+       (λ (x) x)]
       [else
        (define res (call-with-values (λ () (bitmap->png-bytes o)) vector))
-       (when cache (hash-set! cache o res))
+       (hash-set! (ibitmap-cache bitmap) "png-bytes" res)
        res]))
+  (cond
+    [(and nv (snipclass-bytes->image-separately-written-bytes))
+     =>
+     (λ (separately-written-bytes-ht)
+       (define the-bytes (vector-ref nv 0))
+       (define backing-scale (vector-ref nv 1))
+       (define k (hash-count separately-written-bytes-ht))
+       (hash-set! separately-written-bytes-ht k the-bytes)
+       (vector-set! v the-bitmap-index (vector 'separately-written-bytes k backing-scale)))]
+    [else
+     (vector-set! v the-bitmap-index nv)])
 
-  (define (update i)
-    (define o (vector-ref v i))
-    (define nv (and o (to-bytes o)))
-    (vector-set! v i nv))
-
-  (update 1)
   ;; don't save the cache
   (vector-set! v 5 (make-hash))
   (recur v port))
@@ -1899,7 +1965,7 @@ the mask bitmap and the original bitmap are all together in a single bytes!
          curve-segment->path
          mode-color->pen
          
-         snipclass-bytes->image
+         snipclass-bytes->image snipclass-bytes->image-separately-written-bytes
          image->snipclass-bytes
          (contract-out
           [definitely-same-image? (-> image? image? boolean?)])
