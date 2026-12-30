@@ -198,6 +198,11 @@
               (unless (zero? page-no) (shim_printer_new_page printer-ptr))
               (define surface (cairo_image_surface_create CAIRO_FORMAT_ARGB32 px-w px-h))
               (define cr (cairo_create surface))
+              ; The replay only calls init-cr-matrix (below) once the recorded
+              ; program touches the transformation; until then it draws with
+              ; cr's own matrix. do-reset-matrix starts from the identity, so
+              ; the scale is never applied twice.
+              (cairo_scale cr (/ RASTER-DPI 72.0) (/ RASTER-DPI 72.0))
               (proc
                (make-object
                 (class (dc-mixin default-dc-backend%)
